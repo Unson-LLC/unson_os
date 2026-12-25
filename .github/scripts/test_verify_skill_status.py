@@ -285,5 +285,111 @@ class VerifySkillStatusTests(unittest.TestCase):
             self.assertIn('page=2', api.call_args.args[0])
 
 
+class FactoryAppTrustBoundaryTests(unittest.TestCase):
+    APP = {'login': 'unson-factory-pr[bot]', 'type': 'Bot'}
+    IMPOSTORS = (
+        {'login': 'unson-factory-pr', 'type': 'User'},
+        {'login': 'unson-factory-pr', 'type': 'Bot'},
+        {'login': 'unson-factory-pr[bot]-evil', 'type': 'Bot'},
+        {'login': 'unson-factory-pr-dev[bot]', 'type': 'Bot'},
+        {'login': 'unson-factory-pr[bot] ', 'type': 'Bot'},
+        {'login': 'xunson-factory-pr[bot]', 'type': 'Bot'},
+        {'login': 'Unson-Factory-PR[bot]', 'type': 'Bot'},
+        {'login': 'UNSON-FACTORY-PR[BOT]', 'type': 'Bot'},
+        {'login': 'unson-factory-pr[bot]', 'type': 'User'},
+        {'login': 'unson-factory-pr[bot]', 'type': 'bot'},
+        {'login': 'unson-factory-pr[bot]'},
+        {'login': 'dependabot[bot]', 'type': 'Bot'},
+        {'login': 'github-actions[bot]', 'type': 'Bot'},
+        {'login': 'cursor[bot]', 'type': 'Bot'},
+        {'login': 'reason-machines[bot]', 'type': 'Bot'},
+    )
+
+    def make_pr(self, body='', user=None, association='MEMBER'):
+        return {
+            'head': {'sha': HEAD},
+            'body': body,
+            'author_association': association,
+            'user': dict(user or {'login': 'writer', 'type': 'User'}),
+        }
+
+    def make_comment(self, body, user, association='NONE'):
+        return {'body': body, 'author_association': association, 'user': dict(user)}
+
+    def test_factory_app_login_constant(self):
+        self.assertEqual(m.FACTORY_APP_LOGIN, 'unson-factory-pr[bot]')
+
+    def test_only_exact_factory_app_comment_is_trusted(self):
+        app_comment = self.make_comment(RECORD, self.APP)
+        self.assertTrue(m.factory_app_comment(app_comment))
+        self.assertTrue(m.ledger_trusted(app_comment))
+        for association in ('OWNER', 'MEMBER', 'COLLABORATOR'):
+            self.assertTrue(m.ledger_trusted(self.make_comment(RECORD, {'login': 'someone'}, association)))
+        self.assertFalse(m.ledger_trusted(self.make_comment(RECORD, {'login': 'someone'}, 'CONTRIBUTOR')))
+        for user in self.IMPOSTORS:
+            with self.subTest(user=user):
+                impostor = self.make_comment(RECORD, user)
+                self.assertFalse(m.factory_app_comment(impostor))
+                self.assertFalse(m.ledger_trusted(impostor))
+
+    def test_pr_body_by_factory_app_is_not_trusted(self):
+        app_pr = self.make_pr(body=RECORD, user=self.APP, association='NONE')
+        self.assertFalse(m.factory_app_comment(app_pr))
+        self.assertFalse(m.ledger_trusted(app_pr))
+        self.assertEqual(m.decide(REPO, 7, app_pr, [])[0], 'failure')
+
+    def test_decide_accepts_factory_app_comment_and_rejects_impostors(self):
+        state, reason, _ = m.decide(REPO, 7, self.make_pr(), [self.make_comment(RECORD, self.APP)])
+        self.assertEqual(state, 'success', reason)
+        for user in self.IMPOSTORS:
+            with self.subTest(user=user):
+                state, _, _ = m.decide(REPO, 7, self.make_pr(), [self.make_comment(RECORD, user)])
+                self.assertEqual(state, 'failure')
+
+    def test_later_factory_app_fail_overrides_pass(self):
+        comments = [
+            self.make_comment(RECORD, self.APP),
+            self.make_comment(RECORD.replace('result=PASS', 'result=FAIL'), self.APP),
+        ]
+        self.assertEqual(m.decide(REPO, 7, self.make_pr(), comments)[0], 'failure')
+
+    def test_publish_trusts_factory_app_comment_without_permission_lookup(self):
+        comments = [self.make_comment(RECORD, self.APP)]
+        with patch.object(m, 'api', side_effect=[self.make_pr(), comments, {}]) as api, \
+                patch.object(m, 'readable_evidence', return_value=True), patch('builtins.print'):
+            m.publish(REPO, 7, 'test-only')
+        self.assertEqual(api.call_args.args[2]['state'], 'success')
+        self.assertFalse(any('/collaborators/' in call.args[0] for call in api.call_args_list))
+
+    def test_publish_rejects_impostors_and_app_authored_pr_body(self):
+        not_found = m.urllib.error.HTTPError('https://example.com', 404, 'missing', {}, None)
+        for user in (
+            {'login': 'unson-factory-pr', 'type': 'User'},
+            {'login': 'unson-factory-pr[bot]', 'type': 'User'},
+            {'login': 'dependabot[bot]', 'type': 'Bot'},
+            {'login': 'Unson-Factory-PR[bot]', 'type': 'Bot'},
+        ):
+            with self.subTest(user=user), \
+                    patch.object(m, 'api', side_effect=[self.make_pr(), [self.make_comment(RECORD, user)], not_found, {}]) as api, \
+                    patch.object(m, 'readable_evidence', return_value=True), patch('builtins.print'):
+                m.publish(REPO, 7, 'test-only')
+                self.assertEqual(api.call_args.args[2]['state'], 'failure')
+                self.assertTrue(any('/collaborators/' in call.args[0] for call in api.call_args_list))
+
+        evil = self.make_comment(RECORD, {'login': 'unson-factory-pr[bot]-evil', 'type': 'Bot'})
+        with patch.object(m, 'api', side_effect=[self.make_pr(), [evil], {}]) as api, \
+                patch.object(m, 'readable_evidence', return_value=True), patch('builtins.print'):
+            m.publish(REPO, 7, 'test-only')
+            self.assertEqual(api.call_args.args[2]['state'], 'failure')
+            self.assertFalse(any('/collaborators/' in call.args[0] for call in api.call_args_list))
+
+        app_pr = self.make_pr(body=RECORD, user=self.APP, association='NONE')
+        with patch.object(m, 'api', side_effect=[app_pr, [], not_found, {}]) as api, \
+                patch.object(m, 'readable_evidence', return_value=True), patch('builtins.print'):
+            m.publish(REPO, 7, 'test-only')
+            self.assertEqual(api.call_args.args[2]['state'], 'failure')
+            self.assertTrue(any('/collaborators/' in call.args[0] for call in api.call_args_list))
+
+
 if __name__ == '__main__':
     unittest.main()
